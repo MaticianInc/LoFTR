@@ -11,6 +11,8 @@ class FinePreprocess(nn.Module):
         self.config = config
         self.cat_c_feat = config['fine_concat_coarse_feat']
         self.W = self.config['fine_window_size']
+        # Flag to enable fixed-size output for TensorRT
+        self.fix_output_size = config.get('fix_output_size', False)
 
         d_model_c = self.config['coarse']['d_model']
         d_model_f = self.config['fine']['d_model']
@@ -28,10 +30,16 @@ class FinePreprocess(nn.Module):
 
     def forward(self, feat_f0, feat_f1, feat_c0, feat_c1, data):
         W = self.W
-        stride = data['hw0_f'][0] // data['hw0_c'][0]
+        # Explicit int cast for stride to avoid "0-d Tensor" errors in TRT
+        if self.fix_output_size:
+            stride_val = data['hw0_f'][0] // data['hw0_c'][0]
+            stride = int(stride_val.item()) if hasattr(stride_val, 'item') else int(stride_val)
+        else:
+            stride = data['hw0_f'][0] // data['hw0_c'][0]
 
         data.update({'W': W})
-        if data['b_ids'].shape[0] == 0:
+        # Skip empty check when using fixed output size (M is never 0)
+        if not self.fix_output_size and data['b_ids'].shape[0] == 0:
             feat0 = torch.empty(0, self.W**2, self.d_model_f, device=feat_f0.device)
             feat1 = torch.empty(0, self.W**2, self.d_model_f, device=feat_f0.device)
             return feat0, feat1
