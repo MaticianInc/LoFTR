@@ -63,6 +63,7 @@ class CoarseMatching(nn.Module):
         # general config
         self.thr = config['thr']
         self.border_rm = config['border_rm']
+        self.fix_output_size = config.get('fix_output_size', False)
         # -- # for trainig fine-level LoFTR
         self.train_coarse_percent = config['train_coarse_percent']
         self.train_pad_num_gt_min = config['train_pad_num_gt_min']
@@ -83,6 +84,30 @@ class CoarseMatching(nn.Module):
             self.skh_prefilter = config['skh_prefilter']
         else:
             raise NotImplementedError()
+
+    def _apply_border_mask(self, mask, data, axes_lengths, fill_value):
+        """Apply border masking with rearrange."""
+        mask = rearrange(mask, 'b (h0c w0c) (h1c w1c) -> b h0c w0c h1c w1c', **axes_lengths)
+        if 'mask0' not in data:
+            mask_border(mask, self.border_rm, fill_value)
+        else:
+            mask_border_with_padding(mask, self.border_rm, fill_value, data['mask0'], data['mask1'])
+        return rearrange(mask, 'b h0c w0c h1c w1c -> b (h0c w0c) (h1c w1c)', **axes_lengths)
+
+    def _compute_keypoint_coords(self, i_ids, j_ids, b_ids, data):
+        """Compute keypoint coordinates from indices."""
+        scale = data['hw0_i'][0] / data['hw0_c'][0]
+        scale0 = scale * data['scale0'][b_ids] if 'scale0' in data else scale
+        scale1 = scale * data['scale1'][b_ids] if 'scale1' in data else scale
+
+        mkpts0_c = torch.stack(
+            [i_ids % data['hw0_c'][1], i_ids // data['hw0_c'][1]],
+            dim=1).float() * scale0
+        mkpts1_c = torch.stack(
+            [j_ids % data['hw1_c'][1], j_ids // data['hw1_c'][1]],
+            dim=1).float() * scale1
+
+        return mkpts0_c, mkpts1_c
 
     def forward(self, feat_c0, feat_c1, data, mask_c0=None, mask_c1=None):
         """
@@ -145,7 +170,10 @@ class CoarseMatching(nn.Module):
         data.update({'conf_matrix': conf_matrix})
 
         # predict coarse matches from conf_matrix
-        data.update(**self.get_coarse_match(conf_matrix, data))
+        if self.fix_output_size:
+            data.update(**self.get_coarse_match_fixed_size(conf_matrix, data))
+        else:
+            data.update(**self.get_coarse_match(conf_matrix, data))
 
     @torch.no_grad()
     def get_coarse_match(self, conf_matrix, data):
@@ -173,15 +201,7 @@ class CoarseMatching(nn.Module):
         _device = conf_matrix.device
         # 1. confidence thresholding
         mask = conf_matrix > self.thr
-        mask = rearrange(mask, 'b (h0c w0c) (h1c w1c) -> b h0c w0c h1c w1c',
-                         **axes_lengths)
-        if 'mask0' not in data:
-            mask_border(mask, self.border_rm, False)
-        else:
-            mask_border_with_padding(mask, self.border_rm, False,
-                                     data['mask0'], data['mask1'])
-        mask = rearrange(mask, 'b h0c w0c h1c w1c -> b (h0c w0c) (h1c w1c)',
-                         **axes_lengths)
+        mask = self._apply_border_mask(mask, data, axes_lengths, False)
 
         # 2. mutual nearest
         mask = mask \
@@ -239,15 +259,7 @@ class CoarseMatching(nn.Module):
         coarse_matches = {'b_ids': b_ids, 'i_ids': i_ids, 'j_ids': j_ids}
 
         # 4. Update with matches in original image resolution
-        scale = data['hw0_i'][0] / data['hw0_c'][0]
-        scale0 = scale * data['scale0'][b_ids] if 'scale0' in data else scale
-        scale1 = scale * data['scale1'][b_ids] if 'scale1' in data else scale
-        mkpts0_c = torch.stack(
-            [i_ids % data['hw0_c'][1], i_ids // data['hw0_c'][1]],
-            dim=1) * scale0
-        mkpts1_c = torch.stack(
-            [j_ids % data['hw1_c'][1], j_ids // data['hw1_c'][1]],
-            dim=1) * scale1
+        mkpts0_c, mkpts1_c = self._compute_keypoint_coords(i_ids, j_ids, b_ids, data)
 
         # These matches is the current prediction (for visualization)
         coarse_matches.update({
@@ -259,3 +271,74 @@ class CoarseMatching(nn.Module):
         })
 
         return coarse_matches
+
+    @torch.no_grad()
+    def get_coarse_match_fixed_size(self, conf_matrix, data):
+        """
+        Returns fixed B*L matches.
+
+        Args:
+            conf_matrix (torch.Tensor): [B, L, S]
+            data (dict): with keys ['hw0_i', 'hw1_i', 'hw0_c', 'hw1_c']
+        Returns:
+            coarse_matches (dict): {
+                'b_ids': [M,],  # M = B * L (fixed size)
+                'i_ids': [M,],
+                'j_ids': [M,],
+                'mkpts0_c': [M, 2],
+                'mkpts1_c': [M, 2],
+                'mconf': [M,]  # Invalid matches have mconf = 0
+            }
+        """
+        # Explicit casting for TensorRT
+        axes_lengths = {
+            'h0c': int(data['hw0_c'][0]),
+            'w0c': int(data['hw0_c'][1]),
+            'h1c': int(data['hw1_c'][0]),
+            'w1c': int(data['hw1_c'][1])
+        }
+        _device = conf_matrix.device
+        B, L, _ = conf_matrix.shape
+
+        # 1. Confidence thresholding
+        mask = (conf_matrix > self.thr).float()
+
+        # 2. Mask border (Keep fixed shape, use 0.0 instead of False)
+        mask = self._apply_border_mask(mask, data, axes_lengths, 0.0)
+
+        # 3. Mutual nearest neighbor
+        mask = mask \
+            * (conf_matrix == conf_matrix.max(dim=2, keepdim=True)[0]).float() \
+            * (conf_matrix == conf_matrix.max(dim=1, keepdim=True)[0]).float()
+
+        # Instead of mask.nonzero(), we generate indices for the entire grid.
+        # This ensures M is always N * L
+        b_idx = torch.arange(B, device=_device).view(B, 1).expand(B, L)
+        i_idx = torch.arange(L, device=_device).view(1, L).expand(B, L)
+
+        # Find the best match 'j' for every 'i', even if invalid
+        mask_v, all_j_ids = mask.max(dim=2)
+
+        # Flatten to [M,] where M = B * L
+        b_ids = b_idx.reshape(-1)
+        i_ids = i_idx.reshape(-1)
+        j_ids = all_j_ids.reshape(-1)
+        mask_v_flat = mask_v.reshape(-1)
+
+        # Select confidence scores
+        mconf = conf_matrix[b_ids, i_ids, j_ids]
+
+        # Zero out invalid matches
+        mconf = mconf * mask_v_flat.float()
+
+        # 4. Compute coordinates (Fixed Size - all B*L points)
+        mkpts0_c, mkpts1_c = self._compute_keypoint_coords(i_ids, j_ids, b_ids, data)
+
+        return {
+            'b_ids': b_ids,
+            'i_ids': i_ids,
+            'j_ids': j_ids,
+            'mkpts0_c': mkpts0_c,
+            'mkpts1_c': mkpts1_c,
+            'mconf': mconf,
+        }

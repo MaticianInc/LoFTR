@@ -14,6 +14,7 @@ class LoFTR(nn.Module):
         super().__init__()
         # Misc
         self.config = config
+        self.fix_output_size = config.get('fix_output_size', False)
 
         # Modules
         self.backbone = build_backbone(config)
@@ -21,10 +22,13 @@ class LoFTR(nn.Module):
             config['coarse']['d_model'],
             temp_bug_fix=config['coarse']['temp_bug_fix'])
         self.loftr_coarse = LocalFeatureTransformer(config['coarse'])
-        self.coarse_matching = CoarseMatching(config['match_coarse'])
+        # Copy fix_output_size to match_coarse config
+        match_coarse_cfg = dict(config['match_coarse'])
+        match_coarse_cfg['fix_output_size'] = self.fix_output_size
+        self.coarse_matching = CoarseMatching(match_coarse_cfg)
         self.fine_preprocess = FinePreprocess(config)
         self.loftr_fine = LocalFeatureTransformer(config["fine"])
-        self.fine_matching = FineMatching()
+        self.fine_matching = FineMatching(fix_output_size=self.fix_output_size)
 
     def forward(self, data):
         """ 
@@ -68,7 +72,8 @@ class LoFTR(nn.Module):
 
         # 4. fine-level refinement
         feat_f0_unfold, feat_f1_unfold = self.fine_preprocess(feat_f0, feat_f1, feat_c0, feat_c1, data)
-        if feat_f0_unfold.size(0) != 0:  # at least one coarse level predicted
+        # In fixed output mode, always run loftr_fine
+        if self.fix_output_size or feat_f0_unfold.size(0) != 0:
             feat_f0_unfold, feat_f1_unfold = self.loftr_fine(feat_f0_unfold, feat_f1_unfold)
 
         # 5. match fine-level

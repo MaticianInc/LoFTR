@@ -9,8 +9,9 @@ from kornia.utils.grid import create_meshgrid
 class FineMatching(nn.Module):
     """FineMatching with s2d paradigm"""
 
-    def __init__(self):
+    def __init__(self, fix_output_size: bool = False):
         super().__init__()
+        self.fix_output_size = fix_output_size
 
     def forward(self, feat_f0, feat_f1, data):
         """
@@ -30,7 +31,8 @@ class FineMatching(nn.Module):
         self.M, self.W, self.WW, self.C, self.scale = M, W, WW, C, scale
 
         # corner case: if no coarse matches found
-        if M == 0:
+        # Skip this check when using fixed output size
+        if not self.fix_output_size and M == 0:
             assert self.training == False, "M is always >0, when training, see coarse_matching.py"
             # logger.warning('No matches found in coarse-level.')
             data.update({
@@ -66,7 +68,11 @@ class FineMatching(nn.Module):
         # mkpts0_f and mkpts1_f
         mkpts0_f = data['mkpts0_c']
         scale1 = scale * data['scale1'][data['b_ids']] if 'scale0' in data else scale
-        mkpts1_f = data['mkpts1_c'] + (coords_normed * (W // 2) * scale1)[:len(data['mconf'])]
+        # In fixed output mode, coords_normed has same length as mconf (B*L), no slicing needed
+        if self.fix_output_size:
+            mkpts1_f = data['mkpts1_c'] + (coords_normed * (W // 2) * scale1)
+        else:
+            mkpts1_f = data['mkpts1_c'] + (coords_normed * (W // 2) * scale1)[:len(data['mconf'])]
 
         data.update({
             "mkpts0_f": mkpts0_f,
