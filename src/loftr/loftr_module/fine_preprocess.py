@@ -30,12 +30,10 @@ class FinePreprocess(nn.Module):
 
     def forward(self, feat_f0, feat_f1, feat_c0, feat_c1, data):
         W = self.W
+        stride = data['hw0_f'][0] // data['hw0_c'][0]
         # Explicit int cast for stride to avoid "0-d Tensor" errors in TRT
         if self.fix_output_size:
-            stride_val = data['hw0_f'][0] // data['hw0_c'][0]
-            stride = int(stride_val.item()) if hasattr(stride_val, 'item') else int(stride_val)
-        else:
-            stride = data['hw0_f'][0] // data['hw0_c'][0]
+            stride = int(stride.item()) if hasattr(stride, 'item') else int(stride)
 
         data.update({'W': W})
         # Skip empty check when using fixed output size (M is never 0)

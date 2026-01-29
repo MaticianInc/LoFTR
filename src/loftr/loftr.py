@@ -28,7 +28,6 @@ class LoFTR(nn.Module):
         self.coarse_matching = CoarseMatching(match_coarse_cfg)
         self.fine_preprocess = FinePreprocess(config)
         self.loftr_fine = LocalFeatureTransformer(config["fine"])
-        # Pass fix_output_size flag to FineMatching
         self.fine_matching = FineMatching(fix_output_size=self.fix_output_size)
 
     def forward(self, data):
